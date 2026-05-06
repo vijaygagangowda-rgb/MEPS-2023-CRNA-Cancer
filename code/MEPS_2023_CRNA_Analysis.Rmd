@@ -1,7 +1,7 @@
 ---
 title: "Determinants of Cost-Related Prescription Nonadherence Among U.S. Adults With Cancer"
 subtitle: "Secondary Analysis of the 2023 Medical Expenditure Panel Survey (MEPS)"
-author: "Gagan Vijay, MPH Candidate — Brown School, Washington University in St. Louis"
+author: "Gagan Vijay, MPH Candidate — School of Public Health, Washington University in St. Louis"
 date: "Last compiled: `r format(Sys.Date(), '%B %d, %Y')`"
 output:
   html_document:
