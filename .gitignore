@@ -1,0 +1,23 @@
+# Data files (download from AHRQ)
+*.dta
+*.sas7bdat
+*.rds
+
+# Capstone paper (not for public distribution)
+*.docx
+!output/*.docx
+
+# R artifacts
+.Rhistory
+.Rdata
+.Rproj.user/
+*.Rproj
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*~
+*.swp
+*.tmp

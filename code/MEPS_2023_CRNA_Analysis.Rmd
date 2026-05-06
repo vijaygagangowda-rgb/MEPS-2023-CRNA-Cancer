@@ -1,0 +1,590 @@
+---
+title: "Determinants of Cost-Related Prescription Nonadherence Among U.S. Adults With Cancer"
+subtitle: "Secondary Analysis of the 2023 Medical Expenditure Panel Survey (MEPS)"
+author: "Gagan Vijay, MPH Candidate — Brown School, Washington University in St. Louis"
+date: "Last compiled: `r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 4
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    number_sections: true
+    theme: readable
+    highlight: tango
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = FALSE,
+                      fig.width = 9, fig.height = 7, dpi = 300, fig.align = "center")
+if (!dir.exists("output"))  dir.create("output")
+if (!dir.exists("figures")) dir.create("figures")
+```
+
+# Project Overview
+
+## Background
+
+Cost-related prescription medication nonadherence (CRNA) — skipping, reducing, or delaying medication due to cost — is a barrier to effective cancer treatment. This analysis examines health equity factors (insurance coverage, income level, race/ethnicity) associated with CRNA among U.S. adults with cancer using nationally representative 2023 MEPS data.
+
+## Objectives
+
+1. Determine the national prevalence of CRNA among adults with cancer
+2. Examine associations between health equity factors and CRNA
+3. Assess whether associations persist after adjusting for demographic and health-related covariates
+
+## Study Design
+
+| Feature | Detail |
+|---------|--------|
+| Design | Cross-sectional secondary data analysis |
+| Data source | MEPS 2023 Full-Year Consolidated File (HC-251) |
+| Population | Civilian non-institutionalized U.S. adults with cancer (CANCERDX = 1) |
+| Outcome | CRNA (AFRDPM42): binary (Yes/No) |
+| Analytic approach | Survey-weighted logistic regression (quasibinomial, svyglm) |
+| Final N | 2,013 adults with cancer (80 CRNA events) |
+
+---
+
+# Environment Setup
+
+Each package serves a specific analytic role:
+
+| Package | Purpose |
+|---------|---------|
+| `haven` | Read Stata .dta files (MEPS distribution format) |
+| `dplyr`, `tidyr`, `forcats`, `stringr` | Data wrangling, factor management |
+| `survey` | Complex survey estimation (stratified cluster design) |
+| `gtsummary`, `gt`, `flextable`, `officer` | Publication-quality tables |
+| `broom` | Tidy model coefficient extraction |
+| `ggplot2`, `scales` | Visualization |
+
+```{r packages, message=FALSE}
+library(haven)
+library(dplyr)
+library(tidyr)
+library(forcats)
+library(stringr)
+library(survey)
+library(gtsummary)
+library(gt)
+library(flextable)
+library(officer)
+library(broom)
+library(ggplot2)
+library(scales)
+```
+
+---
+
+# Data Loading
+
+MEPS public-use files are available from [AHRQ](https://meps.ahrq.gov). **Update the file paths below** to your local locations.
+
+```{r data-load}
+# ╔══════════════════════════════════════════════════════╗
+# ║  UPDATE THESE PATHS to your local file locations     ║
+# ╚══════════════════════════════════════════════════════╝
+path_h251  <- "/Users/GAGANV/Downloads/h251.dta"
+path_h249  <- "/Users/GAGANV/Downloads/h249.dta"
+path_h248a <- "/Users/GAGANV/Downloads/h248a.dta"
+
+stopifnot(file.exists(path_h251))
+stopifnot(file.exists(path_h249))
+stopifnot(file.exists(path_h248a))
+
+h251  <- read_dta(path_h251)   # Full-Year Consolidated (PRIMARY)
+h249  <- read_dta(path_h249)   # Conditions (reference only)
+h248a <- read_dta(path_h248a)  # Prescribed Medicines (reference only)
+
+cat("HC-251:", nrow(h251), "rows | HC-249:", nrow(h249), "rows | HC-248A:", nrow(h248a), "rows\n")
+```
+
+## Helper: Clean MEPS Numeric Variables
+
+MEPS encodes special missing values as negatives: -1 (Inapplicable), -7 (Refused), -8 (Don't know), -9 (Not ascertained). This function converts all negatives to NA.
+
+```{r helper}
+clean_meps_numeric <- function(x) {
+  x <- as.numeric(x)
+  x[x < 0] <- NA
+  x
+}
+```
+
+---
+
+# Data Management
+
+## Step 1: Cancer Cohort Identification
+
+Cancer diagnosed via person-level flag CANCERDX (1 = diagnosed). Cancer type classified using site-specific flags with hierarchical assignment.
+
+```{r cancer-cohort}
+if (!("CANCERDX" %in% names(h251))) stop("CANCERDX not found in HC-251.")
+
+data_cancer <- h251 %>%
+  mutate(cancerdx_clean = clean_meps_numeric(CANCERDX)) %>%
+  filter(cancerdx_clean == 1) %>%
+  mutate(
+    CABREAST_clean = if ("CABREAST" %in% names(.)) clean_meps_numeric(CABREAST) else NA_real_,
+    CALUNG_clean   = if ("CALUNG"   %in% names(.)) clean_meps_numeric(CALUNG)   else NA_real_,
+    CACOLON_clean  = if ("CACOLON"  %in% names(.)) clean_meps_numeric(CACOLON)  else NA_real_,
+    CAPROSTA_clean = if ("CAPROSTA" %in% names(.)) clean_meps_numeric(CAPROSTA) else NA_real_,
+    cancer_type = factor(case_when(
+      CABREAST_clean == 1 ~ "Breast",
+      CALUNG_clean   == 1 ~ "Lung",
+      CACOLON_clean  == 1 ~ "Colorectal",
+      CAPROSTA_clean == 1 ~ "Prostate",
+      TRUE                ~ "Other"
+    ))
+  )
+
+cat("Cancer cohort N:", nrow(data_cancer), "\n\n")
+print(table(data_cancer$cancer_type, useNA = "ifany"))
+```
+
+## Step 2: Outcome Variable (CRNA)
+
+AFRDPM42: "Was [person] unable to get or delayed getting Rx because couldn't afford it?" (1 = Yes, 2 = No). Recoded to binary 1/0.
+
+```{r outcome}
+if (!("AFRDPM42" %in% names(data_cancer))) stop("AFRDPM42 not found.")
+
+data_cancer <- data_cancer %>%
+  mutate(
+    afford_rx    = clean_meps_numeric(AFRDPM42),
+    rx_barrier   = case_when(afford_rx == 1 ~ 1, afford_rx == 2 ~ 0, TRUE ~ NA_real_),
+    rx_barrier_f = factor(rx_barrier, levels = c(0, 1), labels = c("No", "Yes"))
+  )
+
+cat("Outcome distribution:\n")
+print(table(data_cancer$rx_barrier_f, useNA = "always"))
+```
+
+## Step 3: Exposure and Covariate Variables
+
+### Insurance Coverage (3 categories)
+
+Constructed hierarchically from four "ever enrolled" flags. Key decision: **Medicaid/dual + uninsured combined into "Medicaid eligible"** because uninsured cell was effectively zero among cancer patients.
+
+### Income Level (5 FPL-based categories)
+
+Based on POVCAT23: Poor (<100% FPL), Near poor (100-124%), Low income (125-199%), Middle income (200-399%), High income (>=400%).
+
+### Race/Ethnicity (4 categories after collapsing)
+
+NH Asian (2 events) + Other/Multiple (5 events) collapsed into "Other" for estimation stability.
+
+### Self-Rated Health (4 categories after collapsing)
+
+Excellent (2 events) + Very good (15 events) collapsed into "Excellent/Very good" for reference category stability.
+
+```{r predictors}
+data_cancer <- data_cancer %>%
+  mutate(
+    # Insurance flags
+    prvev_clean = if ("PRVEV23" %in% names(.)) clean_meps_numeric(PRVEV23) else NA_real_,
+    mcrev_clean = if ("MCREV23" %in% names(.)) clean_meps_numeric(MCREV23) else NA_real_,
+    mcdev_clean = if ("MCDEV23" %in% names(.)) clean_meps_numeric(MCDEV23) else NA_real_,
+    unins_clean = if ("UNINS23" %in% names(.)) clean_meps_numeric(UNINS23) else NA_real_,
+
+    insurance_4cat = case_when(
+      unins_clean == 1 ~ "Uninsured",
+      prvev_clean == 1 ~ "Private",
+      mcdev_clean == 1 ~ "Medicaid / Dual",
+      mcrev_clean == 1 & (is.na(mcdev_clean) | mcdev_clean != 1) &
+        (is.na(prvev_clean) | prvev_clean != 1) ~ "Medicare only",
+      TRUE ~ NA_character_
+    ),
+    # ANALYTIC: Medicaid/Dual + Uninsured → "Medicaid eligible"
+    insurance_3cat = case_when(
+      insurance_4cat == "Private"              ~ "Private",
+      insurance_4cat == "Medicare only"        ~ "Medicare only",
+      insurance_4cat %in% c("Medicaid / Dual", "Uninsured") ~ "Medicaid eligible",
+      TRUE ~ NA_character_
+    ),
+    insurance_type = factor(insurance_3cat, levels = c("Private", "Medicare only", "Medicaid eligible")),
+
+    poverty_level = factor(clean_meps_numeric(POVCAT23), levels = 1:5,
+      labels = c("Poor", "Near poor", "Low income", "Middle income", "High income")),
+
+    race_ethnicity = factor(clean_meps_numeric(RACETHX), levels = 1:5,
+      labels = c("Hispanic", "NH White", "NH Black", "NH Asian", "Other / Multiple")),
+
+    age_years     = clean_meps_numeric(AGE23X),
+    sex           = factor(clean_meps_numeric(SEX), levels = 1:2, labels = c("Male", "Female")),
+    health_rating = factor(clean_meps_numeric(RTHLTH42), levels = 1:5,
+      labels = c("Excellent", "Very good", "Good", "Fair", "Poor"))
+  )
+
+# Collapse sparse categories
+data_cancer <- data_cancer %>%
+  mutate(
+    race_ethnicity = fct_collapse(race_ethnicity, "Other" = c("NH Asian", "Other / Multiple")),
+    health_rating  = fct_collapse(health_rating, "Excellent/Very good" = c("Excellent", "Very good"))
+  )
+
+cat("Insurance (3-cat):\n"); print(table(data_cancer$insurance_type, useNA = "always"))
+cat("\nRace/ethnicity (collapsed):\n"); print(table(data_cancer$race_ethnicity, useNA = "always"))
+cat("\nSelf-rated health (collapsed):\n"); print(table(data_cancer$health_rating, useNA = "always"))
+```
+
+## Step 4: Analytic Dataset (Complete Case)
+
+All exclusions documented for the CONSORT-style flow diagram (Figure 1).
+
+```{r analytic-dataset}
+keep_vars <- c("DUPERSID", "rx_barrier", "rx_barrier_f", "insurance_type",
+               "poverty_level", "race_ethnicity", "cancer_type", "age_years",
+               "sex", "health_rating", "PERWT23F", "VARSTR", "VARPSU")
+
+cancer_analytic <- data_cancer %>%
+  select(all_of(keep_vars)) %>%
+  filter(!is.na(rx_barrier_f)) %>%
+  mutate(rx_yes = ifelse(rx_barrier_f == "Yes", 1, 0))
+
+cat("After removing missing outcome:", nrow(cancer_analytic), "\n")
+
+# Weight filtering
+n_pre_wt <- nrow(cancer_analytic)
+cancer_analytic <- cancer_analytic %>% filter(!is.na(PERWT23F) & PERWT23F > 0)
+cat("Excluded zero weights:", n_pre_wt - nrow(cancer_analytic), "| Remaining:", nrow(cancer_analytic), "\n")
+
+# Complete-case filter
+n_pre_cc <- nrow(cancer_analytic)
+cancer_analytic <- cancer_analytic %>%
+  filter(!is.na(insurance_type), !is.na(poverty_level), !is.na(race_ethnicity),
+         !is.na(age_years), !is.na(sex), !is.na(health_rating), !is.na(cancer_type))
+cat("Excluded missing covariates:", n_pre_cc - nrow(cancer_analytic), "\n")
+cat("\n*** FINAL ANALYTIC N:", nrow(cancer_analytic), "| Events:", sum(cancer_analytic$rx_yes), "***\n")
+
+stopifnot(nrow(cancer_analytic) == n_distinct(cancer_analytic$DUPERSID))
+saveRDS(cancer_analytic, "output/cancer_rx_analytic.rds")
+```
+
+---
+
+# Pre-Analysis Diagnostics
+
+## Missing Data, Sparse Cells, Separation
+
+```{r diagnostics}
+# Missing data (should all be 0 after complete-case filter)
+cat("=== Missing Data ===\n")
+cancer_analytic %>%
+  summarise(across(c(insurance_type, poverty_level, race_ethnicity, age_years,
+                     sex, health_rating, cancer_type), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Missing") %>%
+  print()
+
+# Sparse cells
+cat("\n=== Sparse Cell Check ===\n")
+for (v in c("insurance_type", "poverty_level", "race_ethnicity", "cancer_type", "sex", "health_rating")) {
+  tab <- table(cancer_analytic[[v]], cancer_analytic$rx_barrier_f)
+  cat("\n", v, ":\n", sep = ""); print(tab)
+  if (any(tab < 5 & tab > 0)) cat("  WARNING:", sum(tab < 5 & tab > 0), "cells < 5\n")
+}
+
+# Separation check
+cat("\n=== Separation Check ===\n")
+for (v in c("insurance_type", "poverty_level", "race_ethnicity", "cancer_type", "health_rating")) {
+  tab <- table(cancer_analytic[[v]], cancer_analytic$rx_barrier_f, useNA = "no")
+  zeros <- apply(tab, 1, function(r) any(r == 0))
+  cat(v, ": ", if (any(zeros)) "SEPARATION DETECTED" else "OK", "\n", sep = "")
+}
+```
+
+---
+
+# Survey Design
+
+MEPS uses a multi-stage stratified cluster design. Three variables required: VARPSU (cluster), VARSTR (stratum), PERWT23F (person weight). `nest = TRUE` because PSU IDs are reused across strata.
+
+```{r survey-design}
+survey_design <- svydesign(ids = ~VARPSU, strata = ~VARSTR, weights = ~PERWT23F,
+                           data = cancer_analytic, nest = TRUE)
+cat("Survey design created. Estimated population:", format(sum(weights(survey_design)), big.mark = ","), "\n")
+```
+
+---
+
+# Table 1: Descriptive Statistics
+
+```{r table1-labels}
+var_labels <- list(insurance_type = "Insurance Coverage", poverty_level = "Income Level",
+                   race_ethnicity = "Race/Ethnicity", cancer_type = "Cancer Type",
+                   age_years = "Age (years)", sex = "Sex", health_rating = "Self-Rated Health")
+```
+
+```{r table1a}
+table1_unweighted <- cancer_analytic %>%
+  select(rx_barrier_f, insurance_type, poverty_level, race_ethnicity,
+         cancer_type, age_years, sex, health_rating) %>%
+  tbl_summary(by = rx_barrier_f,
+    statistic = list(all_continuous() ~ "{mean} ({sd})", all_categorical() ~ "{n} ({p}%)"),
+    digits = list(all_continuous() ~ c(1, 1), all_categorical() ~ c(0, 1)),
+    missing = "no", label = var_labels) %>%
+  add_overall(last = FALSE) %>% add_n() %>%
+  modify_caption("**Table 1. Baseline Characteristics (Unweighted; MEPS 2023)**") %>%
+  bold_labels() %>% italicize_levels()
+table1_unweighted
+```
+
+```{r table1b}
+table1_weighted <- survey_design %>%
+  tbl_svysummary(by = rx_barrier_f,
+    include = c(insurance_type, poverty_level, race_ethnicity, cancer_type, age_years, sex, health_rating),
+    statistic = list(all_continuous() ~ "{mean} ({sd})", all_categorical() ~ "{n} ({p}%)"),
+    digits = list(all_continuous() ~ c(1, 1), all_categorical() ~ c(0, 1)),
+    missing = "no", label = var_labels) %>%
+  add_overall(last = FALSE) %>% add_n() %>%
+  modify_caption("**Table 1b. Baseline Characteristics (Weighted; MEPS 2023)**") %>%
+  bold_labels() %>% italicize_levels()
+table1_weighted
+```
+
+---
+
+# Hierarchical Logistic Regression (Models 1-3)
+
+## Modeling Strategy
+
+| Model | Variables Added | Purpose |
+|-------|----------------|---------|
+| Model 1 | Insurance + Income + Race/ethnicity | Crude health equity factor associations |
+| Model 2 | + Age + Sex | Adjust for demographic confounders |
+| Model 3 | + Self-rated health + Cancer type | Fully adjusted model |
+
+All models use `quasibinomial()` to account for potential overdispersion.
+
+## Reference Levels
+
+```{r ref-levels}
+cancer_analytic <- cancer_analytic %>%
+  mutate(insurance_type = relevel(insurance_type, ref = "Private"),
+         poverty_level  = relevel(poverty_level, ref = "High income"),
+         race_ethnicity = relevel(race_ethnicity, ref = "NH White"),
+         sex            = relevel(sex, ref = "Male"),
+         health_rating  = relevel(health_rating, ref = "Excellent/Very good"),
+         cancer_type    = fct_relevel(cancer_type, "Other"))
+
+survey_design <- svydesign(ids = ~VARPSU, strata = ~VARSTR, weights = ~PERWT23F,
+                           data = cancer_analytic, nest = TRUE)
+```
+
+## Model 1: Health Equity Factors Only
+
+```{r model1}
+m1 <- svyglm(rx_yes ~ insurance_type + poverty_level + race_ethnicity,
+             design = survey_design, family = quasibinomial())
+summary(m1)
+```
+
+## Model 2: + Age, Sex
+
+Adding age reveals **negative confounding** of the insurance-CRNA association: Medicare enrollees are older, and older age is protective. Once age is controlled, the Medicare effect emerges.
+
+```{r model2}
+m2 <- svyglm(rx_yes ~ insurance_type + poverty_level + race_ethnicity + age_years + sex,
+             design = survey_design, family = quasibinomial())
+summary(m2)
+```
+
+## Model 3: Fully Adjusted (Final)
+
+```{r model3}
+m3 <- svyglm(rx_yes ~ insurance_type + poverty_level + race_ethnicity +
+               age_years + sex + health_rating + cancer_type,
+             design = survey_design, family = quasibinomial())
+summary(m3)
+```
+
+## Wald Tests (Model 3)
+
+```{r wald}
+cat("Insurance:      "); regTermTest(m3, ~insurance_type)
+cat("Income:         "); regTermTest(m3, ~poverty_level)
+cat("Race/ethnicity: "); regTermTest(m3, ~race_ethnicity)
+cat("Health:         "); regTermTest(m3, ~health_rating)
+cat("Cancer type:    "); regTermTest(m3, ~cancer_type)
+```
+
+## Confounding Assessment: Cancer Type
+
+10% change-in-estimate criterion (Maldonado & Greenland, 1993). Cancer type is non-significant (Wald p = 0.78) but removing it changes the sex coefficient by 20.6%, reflecting sex-specific cancer distributions.
+
+```{r confounding}
+m3_no_cancer <- svyglm(rx_yes ~ insurance_type + poverty_level + race_ethnicity +
+                          age_years + sex + health_rating,
+                        design = survey_design, family = quasibinomial())
+
+shared <- intersect(names(coef(m3)), names(coef(m3_no_cancer)))
+shared <- shared[shared != "(Intercept)"]
+change_df <- data.frame(term = shared, beta_with = coef(m3)[shared],
+                        beta_without = coef(m3_no_cancer)[shared]) %>%
+  mutate(pct_change = abs((beta_without - beta_with) / beta_with) * 100)
+
+print(change_df %>% arrange(desc(pct_change)))
+cat("\nMax change:", round(max(change_df$pct_change), 1), "% → Cancer type RETAINED as confounder.\n")
+```
+
+---
+
+# Diagnostics
+
+## Linearity of Logit (Age)
+
+```{r linearity}
+cancer_analytic$age_grp <- cut(cancer_analytic$age_years, breaks = c(18, 49, 64, 74, 120),
+                                labels = c("18-49", "50-64", "65-74", "75+"))
+design_age <- svydesign(ids = ~VARPSU, strata = ~VARSTR, weights = ~PERWT23F,
+                        data = cancer_analytic, nest = TRUE)
+m3_ag <- svyglm(rx_yes ~ insurance_type + poverty_level + race_ethnicity +
+                  age_grp + sex + health_rating + cancer_type,
+                design = design_age, family = quasibinomial())
+cat("Age group ORs (should decrease monotonically):\n")
+ag <- coef(m3_ag)[grep("age_grp", names(coef(m3_ag)))]
+print(data.frame(group = names(ag), beta = round(ag, 3), OR = round(exp(ag), 2)))
+```
+
+## VIF
+
+```{r vif}
+tryCatch({
+  library(car)
+  glm_v <- glm(rx_yes ~ insurance_type + poverty_level + race_ethnicity +
+                  age_years + sex + health_rating + cancer_type,
+                data = drop_na(cancer_analytic), family = binomial())
+  print(car::vif(glm_v))
+}, error = function(e) cat("VIF skipped:", conditionMessage(e), "\n"))
+```
+
+## Cook's Distance
+
+```{r cooks}
+glm_c <- glm(rx_yes ~ insurance_type + poverty_level + race_ethnicity +
+               age_years + sex + health_rating + cancer_type,
+             data = drop_na(cancer_analytic), family = binomial())
+cd <- cooks.distance(glm_c)
+cat("Cutoff (4/n):", round(4/nrow(cancer_analytic), 5),
+    "| Above cutoff:", sum(cd > 4/nrow(cancer_analytic)), "\n")
+```
+
+---
+
+# Table 2: Odds Ratios
+
+```{r table2}
+extract_or <- function(model, name) {
+  broom::tidy(model) %>%
+    mutate(OR = exp(estimate), CI_low = exp(estimate - 1.96*std.error),
+           CI_high = exp(estimate + 1.96*std.error), Model = name) %>%
+    select(Model, term, OR, CI_low, CI_high, p.value)
+}
+
+table2_all <- bind_rows(extract_or(m1, "Model 1"), extract_or(m2, "Model 2"),
+                        extract_or(m3, "Model 3 (Final)"))
+print(table2_all, n = 50)
+
+write.csv(table2_all, "output/Table2_OR_AllModels.csv", row.names = FALSE)
+write.csv(extract_or(m3, "Model 3"), "output/Table2_OR_Model3_Final.csv", row.names = FALSE)
+```
+
+---
+
+# Figures
+
+```{r fig2, fig.height=7, fig.width=8}
+prev_by <- function(d, v) {
+  r <- svyby(~rx_yes, as.formula(paste0("~", v)), d, svymean, na.rm=TRUE, vartype="ci")
+  data.frame(group=v, level=as.character(r[[1]]), prev=r$rx_yes, low=r$ci_l, high=r$ci_u)
+}
+ov <- svymean(~rx_yes, survey_design, na.rm=TRUE)
+ov_ci <- confint(ov)
+prev_all <- bind_rows(
+  data.frame(group="Overall", level="All cancer patients", prev=as.numeric(ov),
+             low=as.numeric(ov_ci[1]), high=as.numeric(ov_ci[2])),
+  prev_by(survey_design, "insurance_type"),
+  prev_by(survey_design, "poverty_level"),
+  prev_by(survey_design, "race_ethnicity")
+) %>% mutate(
+  group = factor(group, levels=c("Overall","insurance_type","poverty_level","race_ethnicity"),
+                 labels=c("Overall","Insurance Coverage","Income Level","Race/Ethnicity")),
+  level = factor(level, levels=rev(unique(level))))
+
+ggplot(prev_all, aes(x=prev, y=level)) +
+  geom_point(size=2.5) + geom_errorbarh(aes(xmin=low, xmax=high), height=0.2) +
+  scale_x_continuous(labels=percent_format(accuracy=0.1)) +
+  facet_grid(group~., scales="free_y", space="free_y", switch="y") +
+  labs(x="Weighted Prevalence of CRNA", y=NULL,
+       title="Figure 2. Weighted Prevalence of CRNA\nAmong U.S. Adults With Cancer (MEPS 2023)") +
+  theme_minimal(base_size=11) +
+  theme(strip.placement="outside", strip.text.y.left=element_text(angle=0, face="bold"),
+        plot.title=element_text(face="bold", size=12))
+ggsave("figures/Figure2_Weighted_Prevalence_CRNA.png", width=8, height=7, dpi=300)
+```
+
+```{r fig3, fig.height=8, fig.width=9}
+or_df <- broom::tidy(m3) %>% filter(term != "(Intercept)") %>%
+  mutate(OR=exp(estimate), CI_low=exp(estimate-1.96*std.error),
+         CI_high=exp(estimate+1.96*std.error), sig=ifelse(p.value<0.05,"p < 0.05","NS"),
+         term_clean=term %>% gsub("insurance_type","Insurance: ",.) %>%
+           gsub("poverty_level","Income: ",.) %>% gsub("race_ethnicity","Race: ",.) %>%
+           gsub("health_rating","Health: ",.) %>% gsub("cancer_type","Cancer: ",.) %>%
+           gsub("sexFemale","Female (vs Male)",.) %>% gsub("age_years","Age (per year)",.),
+         group=case_when(grepl("Insurance",term_clean)~"Insurance Coverage",
+                         grepl("Income",term_clean)~"Income Level",
+                         grepl("Race",term_clean)~"Race/Ethnicity",
+                         grepl("Health",term_clean)~"Self-Rated Health",
+                         grepl("Cancer",term_clean)~"Cancer Type", TRUE~"Demographics")) %>%
+  mutate(term_clean=factor(term_clean, levels=rev(term_clean)))
+
+ggplot(or_df, aes(x=OR, y=term_clean, color=sig)) +
+  geom_vline(xintercept=1, linetype="dashed", color="grey40") +
+  geom_point(size=2.5) + geom_errorbarh(aes(xmin=CI_low, xmax=CI_high), height=0.2) +
+  scale_x_log10(breaks=c(0.1,0.25,0.5,1,2,4,8,16)) +
+  scale_color_manual(values=c("p < 0.05"="firebrick","NS"="grey40"), name="Significance") +
+  facet_grid(group~., scales="free_y", space="free_y", switch="y") +
+  labs(x="Adjusted Odds Ratio (95% CI, log scale)", y=NULL,
+       title="Figure 3. Adjusted Odds Ratios for CRNA\n(Model 3, MEPS 2023)") +
+  theme_minimal(base_size=11) +
+  theme(strip.placement="outside", strip.text.y.left=element_text(angle=0, face="bold"),
+        plot.title=element_text(face="bold", size=12), legend.position="bottom")
+ggsave("figures/Figure3_ForestPlot_Model3_OR.png", width=9, height=8, dpi=300)
+```
+
+---
+
+# Key Findings
+
+```{r summary}
+cat("
+==================================================================
+  KEY FINDINGS
+==================================================================
+  Weighted CRNA prevalence: 3.3% (95% CI: 2.6%-4.1%)
+
+  Self-rated health (strongest determinant, Wald p < 0.001):
+    Good:  aOR = 2.03 | Fair: aOR = 4.52 | Poor: aOR = 8.26
+
+  Medicare-only: aOR = 2.47 (1.20-5.07), p = 0.015
+    (masked in Model 1 by negative confounding with age)
+
+  Income level: significant in Model 1, lost after health adjustment
+
+  Race/ethnicity: not significant at any stage
+
+  EPV ratio: 80/18 = 4.4 (below guideline of 10)
+==================================================================
+")
+```
+
+# Session Info
+
+```{r session}
+sessionInfo()
+```
